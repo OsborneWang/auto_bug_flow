@@ -1,0 +1,25 @@
+# Secrets and runtime data — never commit
+config.yaml
+deploy-credentials.txt
+data/
+logs/
+bin/
+*.db
+*.db-wal
+*.db-shm
+*.lock
+
+# Frontend dependencies
+web/node_modules/
+web/.vite/
+.DS_Store
+deploy/container/bugflow-webproxy
+
+# Additional local/runtime artifacts
+*.pid
+*.log
+*.bak
+*.bak-*
+.session_secret
+.env
+.env.*

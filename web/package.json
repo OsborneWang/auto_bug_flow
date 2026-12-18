@@ -1,0 +1,27 @@
+{
+  "name": "bugflow-web",
+  "private": true,
+  "version": "1.0.0",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vue-tsc --noEmit && vite build",
+    "typecheck": "vue-tsc --noEmit",
+    "preview": "vite preview"
+  },
+  "dependencies": {
+    "@vicons/ionicons5": "0.13.0",
+    "dompurify": "3.5.1",
+    "marked": "15.0.12",
+    "naive-ui": "2.45.3",
+    "pinia": "3.0.4",
+    "vue": "3.5.47",
+    "vue-router": "4.6.5"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "6.1.1",
+    "typescript": "5.9.3",
+    "vite": "7.3.8",
+    "vue-tsc": "2.2.12"
+  }
+}

@@ -1,0 +1,25 @@
+[Unit]
+Description=BugFlow - ZenTao ticket & Worker control panel
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Adjust User/Group/paths to your deployment.
+User=bugflow
+Group=bugflow
+WorkingDirectory=/opt/bugflow
+ExecStart=/opt/bugflow/bin/bugflow -config /etc/bugflow/config.yaml
+Restart=on-failure
+RestartSec=3
+# Graceful shutdown (SIGTERM stops HTTP server and loops; active runtime
+# processes remain for next-start reconciliation, so cancel active work first).
+KillSignal=SIGTERM
+TimeoutStopSec=20
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
