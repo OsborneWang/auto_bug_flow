@@ -666,8 +666,17 @@ func (s *Service) finalizeWorker(ar *activeRun, exitCode int, ver agent.Verifica
 	if terr == nil && s.sm.Get().RuntimeMode == "container" {
 		// One-shot cutover: awaiting_acceptance releases the execution slot
 		// immediately; worktree/DB/Redis/evidence remain until acceptance cleanup.
+		stopErr := error(nil)
 		if s.containers != nil {
-			_ = s.containers.StopExecution(t.ID)
+			stopErr = s.containers.StopExecution(t.ID)
+		}
+		if stopErr != nil {
+			s.logger.Error("进入待验收时停止执行容器失败，暂缓释放执行槽位", "ticket_id", t.ID, "error", stopErr)
+			_, _ = s.st.AddTicketEvent(t.ID, "execution_stop_failed", "执行容器停止失败，暂不释放槽位："+stopErr.Error(), "{}", "system")
+			if cur, _ := s.st.GetTicket(t.ID); cur != nil {
+				s.tickets.PublishTicket(cur)
+			}
+			return
 		}
 		if ar.alloc != nil && ar.alloc.Slot > 0 {
 			_ = s.st.ReleaseSlot(ar.alloc.Slot)

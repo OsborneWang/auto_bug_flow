@@ -33,15 +33,44 @@ func New(st *store.Store, cfg *config.Config, sm *settings.Manager, bus *events.
 	if logger == nil {
 		logger = slog.Default()
 	}
-	bin := os.Getenv("BUGFLOW_DOCKER_BIN")
-	if bin == "" {
-		if p, err := exec.LookPath("docker"); err == nil {
-			bin = p
-		} else {
-			bin = "docker"
-		}
+	bin := resolveDockerBin()
+	if strings.Contains(bin, string(filepath.Separator)) {
+		logger.Debug("docker cli resolved", "path", bin)
 	}
 	return &Service{st: st, cfg: cfg, sm: sm, bus: bus, logger: logger, docker: bin}
+}
+
+// resolveDockerBin locates the Docker CLI even when BugFlow runs under systemd
+// with a minimal PATH that omits ~/.local/bin (rootless Docker default).
+func resolveDockerBin() string {
+	if bin := strings.TrimSpace(os.Getenv("BUGFLOW_DOCKER_BIN")); bin != "" {
+		return bin
+	}
+	if p, err := exec.LookPath("docker"); err == nil {
+		return p
+	}
+	candidates := []string{}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, ".local", "bin", "docker"))
+	}
+	candidates = append(candidates, "/usr/local/bin/docker", "/usr/bin/docker")
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() && st.Mode()&0o111 != 0 {
+			return p
+		}
+	}
+	return "docker"
+}
+
+// SetDockerBin overrides the docker binary path (used by tests).
+func (s *Service) SetDockerBin(bin string) { s.docker = bin }
+
+// StopTicketContainers stops both preview and execution containers for a ticket.
+// Preview failures and execution failures are both returned to the caller.
+func (s *Service) StopTicketContainers(ticketID int64) error {
+	pvErr := s.StopTicketPreview(ticketID)
+	execErr := s.StopExecution(ticketID)
+	return errors.Join(pvErr, execErr)
 }
 
 // containerNoProxy builds NO_PROXY for containers so internal DB/Redis/preview
@@ -243,24 +272,45 @@ func (s *Service) StartExecution(ticketID int64) error {
 // StopExecution stops the execution runtime container and waits for its ports
 // to be released.
 func (s *Service) StopExecution(ticketID int64) error {
-	t, err := s.st.GetTicket(ticketID)
 	name := s.execContainerName(ticketID)
-	if err == nil && t != nil {
-		// Search existing slots bound to ticket (may be called before release).
-	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	_, _ = s.dockerRun(ctx, "rm", "-f", name)
-	// Wait for container ports if a leased slot still exists.
-	if sl, _ := s.st.GetSlotByTicket(ticketID); sl != nil {
-		deadline := time.Now().Add(10 * time.Second)
-		for gitops.PortInUse(sl.PreviewPort) || gitops.PortInUse(sl.BackendPort) {
-			if time.Now().After(deadline) {
-				return errors.New("执行容器已停止但端口仍未释放")
+	// Inspect published ports BEFORE removing the container so we can verify
+	// port release even when the execution slot lease was already released.
+	var hostPorts []int
+	if out, err := s.dockerRun(ctx, "inspect", "-f", "{{range $p, $conf := .HostConfig.PortBindings}}{{range $conf}}{{.HostPort}} {{end}}{{end}}", name); err == nil {
+		for _, f := range strings.Fields(out) {
+			var p int
+			if _, err := fmt.Sscanf(f, "%d", &p); err == nil && p > 0 {
+				hostPorts = append(hostPorts, p)
 			}
-			time.Sleep(250 * time.Millisecond)
 		}
 	}
+	out, err := s.dockerRun(ctx, "rm", "-f", name)
+	if err != nil {
+		if strings.Contains(out, "No such container") || strings.Contains(out, "No such object") {
+			return nil
+		}
+		return fmt.Errorf("停止执行容器 %s 失败：%w", name, err)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		busy := false
+		for _, p := range hostPorts {
+			if gitops.PortInUse(p) {
+				busy = true
+				break
+			}
+		}
+		if !busy {
+			break
+		}
+		if time.Now().After(deadline) {
+			return errors.New("执行容器已停止但端口仍未释放")
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	s.publishSlots()
 	return nil
 }
 
@@ -448,7 +498,15 @@ func (s *Service) stopSlot(sl *store.PreviewSlot, reason string) error {
 	if name == "" {
 		name = s.containerName(sl.TicketID, sl.ID)
 	}
-	_, _ = s.dockerRun(ctx, "rm", "-f", name)
+	if out, err := s.dockerRun(ctx, "rm", "-f", name); err != nil {
+		if !strings.Contains(out, "No such container") && !strings.Contains(out, "No such object") {
+			sl.Status = "cleaning"
+			sl.Error = "停止预览容器失败：" + err.Error()
+			_ = s.st.UpdatePreviewSlot(sl)
+			s.publishSlots()
+			return errors.New(sl.Error)
+		}
+	}
 	// Wait for published ports to be released.
 	deadline := time.Now().Add(10 * time.Second)
 	for gitops.PortInUse(sl.FrontendPort) || gitops.PortInUse(sl.BackendPort) {
@@ -463,6 +521,11 @@ func (s *Service) stopSlot(sl *store.PreviewSlot, reason string) error {
 	}
 	ticketID := sl.TicketID
 	_ = s.st.ReleasePreviewSlot(sl.ID)
+	if ticketID > 0 && s.sm.Get().RuntimeMode == "container" {
+		// Avoid leaving stale execution-slot URLs/ports on the ticket after
+		// on-demand preview stops.
+		_ = s.st.UpdateTicketPreview(ticketID, "", "[]")
+	}
 	if ticketID > 0 {
 		_, _ = s.st.AddTicketEvent(ticketID, "preview_stopped", "按需预览已停止，预览槽位 P"+fmt.Sprintf("%d", sl.ID)+" 已释放（"+reason+"）", "{}", "system")
 		if s.bus != nil {
@@ -475,15 +538,55 @@ func (s *Service) stopSlot(sl *store.PreviewSlot, reason string) error {
 	return nil
 }
 
-// ReconcileOnStartup removes stale preview containers/leases from a previous process.
+// ReconcileOnStartup removes stale preview containers/leases from a previous
+// process and cleans up orphaned execution containers whose ticket is terminal,
+// missing, or already released from its execution slot.
 func (s *Service) ReconcileOnStartup() {
-	slots, err := s.st.ListPreviewSlots()
+	if slots, err := s.st.ListPreviewSlots(); err == nil {
+		for _, sl := range slots {
+			if sl.Status == "leased" || sl.Status == "starting" || sl.Status == "cleaning" {
+				_ = s.stopSlot(sl, "服务重启对账")
+			}
+		}
+	}
+	s.ReconcileExecutionContainers()
+}
+
+// ReconcileExecutionContainers removes execution containers labeled
+// bugflow.role=exec that no longer own a matching active slot lease.
+func (s *Service) ReconcileExecutionContainers() {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := s.dockerRun(ctx, "ps", "-a", "--filter", "label=bugflow.role=exec", "--format", "{{.Names}}")
 	if err != nil {
+		s.logger.Warn("对账执行容器列表失败", "error", err)
 		return
 	}
-	for _, sl := range slots {
-		if sl.Status == "leased" || sl.Status == "starting" || sl.Status == "cleaning" {
-			_ = s.stopSlot(sl, "服务重启对账")
+	for _, name := range strings.Fields(out) {
+		if !strings.HasPrefix(name, "bugflow-exec-t") {
+			continue
+		}
+		var tid int64
+		if _, err := fmt.Sscanf(strings.TrimPrefix(name, "bugflow-exec-t"), "%d", &tid); err != nil || tid <= 0 {
+			continue
+		}
+		t, err := s.st.GetTicket(tid)
+		if err != nil {
+			continue
+		}
+		keep := false
+		if t != nil && !ticket.Terminal(t.Status) {
+			if sl, _ := s.st.GetSlotByTicket(tid); sl != nil {
+				keep = true
+			}
+		}
+		if keep {
+			continue
+		}
+		if err := s.StopExecution(tid); err != nil {
+			s.logger.Warn("清理孤儿执行容器失败", "container", name, "error", err)
+		} else {
+			s.logger.Info("已清理无租约的孤儿执行容器", "container", name)
 		}
 	}
 }

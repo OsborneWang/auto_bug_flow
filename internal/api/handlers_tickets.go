@@ -326,25 +326,43 @@ func (s *Server) handleGitInfo(w http.ResponseWriter, r *http.Request) {
 	if ports == nil {
 		ports = []int{}
 	}
+	previewURL := t.PreviewURL
+	previewPorts := ports
+	leasedPreview := false
+	if t.Status == ticket.StatusAwaitingAcceptance && s.sm.Get().RuntimeMode == "container" {
+		if psl, _ := s.st.GetPreviewSlotByTicket(t.ID); psl != nil {
+			leasedPreview = psl.Status == "leased"
+			previewURL = psl.PreviewURL
+			previewPorts = []int{psl.FrontendPort, psl.BackendPort}
+		} else {
+			// No preview container for this ticket: never report the stale
+			// execution-slot preview URL as an active acceptance preview.
+			previewURL = ""
+			previewPorts = []int{}
+		}
+	}
 	resp := map[string]any{
 		"repos": []gitops.RepoInfo{}, "slug": t.Slug, "branch": t.Branch, "worktree": t.Worktree,
-		"db_name": t.DBName, "preview_url": t.PreviewURL, "ports": ports, "error": "",
+		"db_name": t.DBName, "preview_url": previewURL, "ports": previewPorts, "error": "",
 	}
 	// Probe listening ports even when the worktree metadata is not (yet) available
 	// so the UI can distinguish "worker still developing" from "preview ready".
 	portBusy := map[string]bool{}
-	if len(ports) >= 1 {
-		portBusy["preview"] = gitops.PortInUse(ports[0])
+	if len(previewPorts) >= 1 {
+		portBusy["preview"] = gitops.PortInUse(previewPorts[0])
 	}
-	if len(ports) >= 2 {
-		portBusy["backend"] = gitops.PortInUse(ports[1])
+	if len(previewPorts) >= 2 {
+		portBusy["backend"] = gitops.PortInUse(previewPorts[1])
 	}
 	if len(portBusy) > 0 {
 		resp["port_busy"] = portBusy
 	}
 	previewReady := t.Status == ticket.StatusAwaitingAcceptance &&
-		strings.TrimSpace(t.PreviewURL) != "" && gitops.ValidatePreviewURL(t.PreviewURL) == nil &&
-		len(ports) >= 1 && portBusy["preview"] && (len(ports) < 2 || portBusy["backend"])
+		strings.TrimSpace(previewURL) != "" && gitops.ValidatePreviewURL(previewURL) == nil &&
+		len(previewPorts) >= 1 && portBusy["preview"] && (len(previewPorts) < 2 || portBusy["backend"])
+	if t.Status == ticket.StatusAwaitingAcceptance && s.sm.Get().RuntimeMode == "container" {
+		previewReady = previewReady && leasedPreview
+	}
 	resp["preview_ready"] = previewReady
 	if t.Worktree == "" || t.Branch == "" {
 		var ms any

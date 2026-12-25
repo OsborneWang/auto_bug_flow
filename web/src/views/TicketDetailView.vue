@@ -665,7 +665,13 @@ async function openRunLogs(run: Run) {
 }
 
 // ---- preview & git derived ----
-const previewURL = computed(() => (ticket.value?.preview_url || '').trim())
+const previewURL = computed(() => {
+  if (ticket.value?.status === 'awaiting_acceptance' && previewSlot.value?.preview_url) {
+    return String(previewSlot.value.preview_url).trim()
+  }
+  if (ticket.value?.status === 'awaiting_acceptance') return ''
+  return (ticket.value?.preview_url || '').trim()
+})
 const previewURLValid = computed(() => {
   if (!previewURL.value) return false
   try {
@@ -679,7 +685,12 @@ const previewURLValid = computed(() => {
   }
 })
 const portBusy = computed(() => gitInfo.value?.port_busy || null)
-const ticketPorts = computed<number[]>(() => ticket.value?.ports || [])
+const ticketPorts = computed<number[]>(() => {
+  if (ticket.value?.status === 'awaiting_acceptance') {
+    return previewSlot.value ? [previewSlot.value.frontend_port, previewSlot.value.backend_port] : []
+  }
+  return ticket.value?.ports || []
+})
 const isAwaitingAcceptance = computed(() => ticket.value?.status === 'awaiting_acceptance')
 const previewPortListening = computed(() => portBusy.value?.preview === true)
 const backendPortListening = computed(() => portBusy.value?.backend === true)
@@ -711,11 +722,18 @@ const previewPending = computed<{ tone: 'warn' | 'neutral'; title: string; detai
   if (!t) return { tone: 'neutral', title: '当前状态不开放验收预览', detail: '' }
   switch (t.status) {
     case 'awaiting_acceptance':
+      if (!previewSlot.value) {
+        return {
+          tone: 'neutral',
+          title: '开发已完成，执行槽位已释放；点击下方「启动按需预览容器」开启验收预览',
+          detail: '将按需分配预览槽位（8060/8061 或 8070/8071），不再占用开发端口。',
+        }
+      }
       if (!previewURLValid.value) {
         return {
           tone: 'warn',
-          title: 'Worker 已完成，但尚未获取到有效的验收预览地址',
-          detail: '请稍候等待租约信息刷新，或检查 Worker 报告与槽位分配。',
+          title: '预览容器已租用，正在等待预览地址就绪',
+          detail: '请稍候，或检查预览槽位状态。',
         }
       }
       return {
@@ -769,7 +787,7 @@ const showAcceptanceCard = computed(() => {
 })
 const sidePreviewNote = computed(() => {
   const st = ticket.value?.status || ''
-  if (st === 'awaiting_acceptance') return '等待预览服务监听，暂未开放'
+  if (st === 'awaiting_acceptance') return previewSlot.value ? '按需预览启动中，暂未开放' : '开发已完成，点击「启动预览」开启按需预览'
   if (st === 'running') return '开发中，暂未开放预览'
   if (st === 'needs_input') return '等待人工补充，暂未开放预览'
   if (st === 'queued' || st === 'pending_triage' || st === 'needs_clarification' || st === 'plan_review') return '尚未进入待验收，暂未开放预览'
@@ -1074,6 +1092,24 @@ function goSource() {
               <n-button type="error" secondary @click="cancelTicket">取消工单</n-button>
             </template>
             <template v-else-if="ticket.status === 'awaiting_acceptance'">
+              <n-button
+                v-if="!previewReady && !previewSlot"
+                type="primary"
+                secondary
+                :loading="previewBusy"
+                @click="startTicketPreview"
+              >
+                <template #icon><n-icon :component="PlayOutline" /></template>启动预览
+              </n-button>
+              <n-button
+                v-else-if="!previewReady && previewSlot"
+                warning
+                secondary
+                :loading="previewBusy"
+                @click="stopTicketPreview"
+              >
+                <template #icon><n-icon :component="StopCircleOutline" /></template>停止预览
+              </n-button>
               <n-button type="primary" class="accept-btn" :loading="actionBusy === 'accept'" @click="acceptTicket">
                 <template #icon><n-icon :component="RocketOutline" /></template>验收通过并合并
               </n-button>

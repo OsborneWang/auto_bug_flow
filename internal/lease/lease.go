@@ -35,6 +35,9 @@ type Service struct {
 	bus     *events.Bus
 	tickets *ticket.Service
 	logger  *slog.Logger
+	// stopContainers, when set (container runtime mode), stops preview and
+	// execution containers for a ticket before slot release / workspace cleanup.
+	stopContainers func(ticketID int64) error
 
 	mu             sync.Mutex
 	cleaning       map[int]bool
@@ -48,6 +51,12 @@ func New(st *store.Store, sm *settings.Manager, bus *events.Bus, tickets *ticket
 		logger = slog.Default()
 	}
 	return &Service{st: st, sm: sm, bus: bus, tickets: tickets, logger: logger, cleaning: map[int]bool{}, warnedRegistry: map[string]bool{}}
+}
+
+// SetContainerStopper wires container teardown into slot/workspace cleanup so
+// execution containers can never outlive their slot lease unnoticed.
+func (s *Service) SetContainerStopper(fn func(ticketID int64) error) {
+	s.stopContainers = fn
 }
 
 // Allocation is the result of preparing a workspace lease.
@@ -582,6 +591,9 @@ func (s *Service) TriggerCleanup(ticketID int64, evidence string) {
 		return
 	}
 	if strings.TrimSpace(t.Worktree) == "" && strings.TrimSpace(t.Slug) == "" {
+		if s.stopContainers != nil && ticketID > 0 {
+			_ = s.stopContainers(ticketID)
+		}
 		_ = s.st.UpdateTicketCleanup(ticketID, "cleaned", "", store.Now())
 		if t2, _ := s.st.GetTicket(ticketID); t2 != nil {
 			s.tickets.PublishTicket(t2)
@@ -700,6 +712,26 @@ func (s *Service) cleanupSlotSync(ctx context.Context, slot int, ticketID int64,
 		return
 	}
 	cfg := s.sm.Get()
+	if s.stopContainers != nil && ticketID > 0 {
+		if err := s.stopContainers(ticketID); err != nil {
+			msg := "清理容器失败：" + err.Error()
+			s.logger.Warn("资源清理前停止容器失败", "ticket_id", ticketID, "error", err)
+			if slot > 0 {
+				_ = s.st.SetSlotStatus(slot, "cleaning", msg)
+			}
+			_ = s.st.UpdateTicketCleanup(ticketID, "failed", msg, store.Now())
+			_ = s.st.AddLeaseHistory(&store.LeaseHistory{
+				Slot: slot, TicketID: ticketID,
+				Action: "cleanup_failed", Detail: msg,
+			})
+			if t != nil {
+				_, _ = s.st.AddTicketEvent(t.ID, "cleanup_failed", "停止残留容器失败，已暂停槽位释放："+err.Error(), "{}", "system")
+				s.tickets.PublishTicket(t)
+			}
+			s.publishSlots()
+			return
+		}
+	}
 	evidenceDirTpl := cfg.EvidenceDirTemplate
 	ctxObj := gitops.Context{
 		Root: cfg.ProjectRoot, Slot: slot, AcceptedBy: acceptedBy,
