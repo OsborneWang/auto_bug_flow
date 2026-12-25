@@ -76,6 +76,36 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
+func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		s.mapError(w, err)
+		return
+	}
+	if strings.TrimSpace(body.CurrentPassword) == "" || body.NewPassword == "" {
+		writeErr(w, http.StatusBadRequest, "validation_error", "当前密码和新密码不能为空")
+		return
+	}
+	sess := sessionFrom(r)
+	if sess == nil {
+		writeErr(w, http.StatusUnauthorized, "unauthorized", "未登录")
+		return
+	}
+	info, err := s.auth.ChangePassword(sess.Username, body.CurrentPassword, body.NewPassword, auth.TokenFromRequest(r), auth.ClientIP(r))
+	if err != nil {
+		s.mapError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":       true,
+		"password": info,
+		"startup":  s.startupView(),
+	})
+}
+
 // ---- profiles ----
 
 type profileBody struct {
@@ -354,13 +384,23 @@ func (s *Server) handleValidateProfile(w http.ResponseWriter, r *http.Request) {
 
 // ---- settings ----
 
+func (s *Server) startupView() map[string]any {
+	view := s.cfg.PublicView()
+	if info, err := s.auth.PasswordInfo(); err == nil {
+		view["admin_password_source"] = info.Source
+		view["admin_password_updated_at"] = info.UpdatedAt
+		view["admin_password_updated_by"] = info.UpdatedBy
+	}
+	return view
+}
+
 func (s *Server) handleGetSettings(w http.ResponseWriter, r *http.Request) {
 	audit, _ := s.st.ListSettingsAudit(100)
 	runs, _ := s.st.ListSyncRuns(50)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"settings":                 s.sm.Get(),
 		"defaults":                 settings.Default(),
-		"startup":                  s.cfg.PublicView(),
+		"startup":                  s.startupView(),
 		"audit":                    audit,
 		"sync_runs":                runs,
 		"sync_status":              s.syncer.Status(),
@@ -433,7 +473,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	_ = s.leases.SyncPreviewSlotsFromSettings()
 	s.leases.RefreshSlotHealth()
 	s.runner.Wake()
-	writeJSON(w, http.StatusOK, map[string]any{"settings": updated, "changed": changed, "startup": s.cfg.PublicView()})
+	writeJSON(w, http.StatusOK, map[string]any{"settings": updated, "changed": changed, "startup": s.startupView()})
 }
 
 func (s *Server) handleResetSettings(w http.ResponseWriter, r *http.Request) {

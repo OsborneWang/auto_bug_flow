@@ -33,7 +33,7 @@ BugFlow 是一个前后端分离、单二进制部署的小服务：只读同步
 
 ## 功能总览
 
-- **认证与安全**：管理员 bcrypt 密码散列 / 600 权限密码文件；服务端可吊销会话表；HttpOnly + SameSite=Lax Cookie；登录失败指数退避限速；所有 `/api/*` 除 `/api/health` 与 `/api/v1/auth/login` 外全部认证；写操作强制 JSON；统一 `{error:{code,message}}`；操作审计日志；日志不打印密码/Cookie/凭据。
+- **认证与安全**：管理员 bcrypt 密码散列 / 600 权限密码文件；支持在「设置 → 账户与密码」设置自定义管理员密码（SQLite 仅存 bcrypt 散列，立即生效并覆盖启动配置默认密码，其他会话自动失效）；服务端可吊销会话表；HttpOnly + SameSite=Lax Cookie；登录失败指数退避限速；所有 `/api/*` 除 `/api/health` 与 `/api/v1/auth/login` 外全部认证；写操作强制 JSON；统一 `{error:{code,message}}`；操作审计日志；日志不打印密码/Cookie/凭据。
 - **禅道只读同步**：禁用系统代理的 HTTP 客户端 + Cookie Jar；`md5(md5(pw)+verifyRand)` 表单登录；会话过期自动重登一次；解析服务端渲染 `<tr data-id>` 列表与分页；详情页提取重现步骤/期望/流转历史为 Markdown，保留原始文本快照与内容 hash；幂等 upsert；检测标题/状态/优先级/严重度/指派人/描述变化并写时间线事件；禅道侧关闭或转派/不再指派时保留工单并醒目标记，允许人工删除这类本地 gone 工单（需无运行任务与槽位资源；仅删本地数据不改禅道）；记录 `sync_runs` 与同步告警，失败通知。
 - **工单状态机**：11 状态服务端强制合法迁移（非法返回 409）；清晰直派、需要澄清、分析师只读讨论（持久 Pi 会话，每 ticket 一个，独立并发上限）、计划草稿版本化/编辑/冻结审批、FIFO 调度、Worker 实时流与工具动作、`needs_input` 人工回复续跑、待验收预览/提交/证据、退回修改同会话修复、验收合并推送、取消/重试/终止进程组。
 - **Agent / Runtime 管理**：Profile 列表与编辑、新建、复制、停用、设为默认、删除保护（默认/被运行引用不可删）；保存即版本 +1 并写历史快照；每次 run 冻结 profile 快照；提供「校验模型/环境」；预置分析师（Pi）、Worker（Pi）、OMP（Worker）。
@@ -146,7 +146,7 @@ chmod 600 config.yaml
 本地运行路径：
 
 - 访问地址：`http://127.0.0.1:8090`（局域网使用 `http://<本机局域网IP>:8090`）
-- 管理员账号与密码：由启动配置 `admin` 决定
+- 管理员账号与默认密码：由启动配置 `admin` 决定；登录后可在「设置 → 账户与密码」或右上角用户菜单「修改密码」设置自定义密码（立即生效，覆盖默认密码）
 - 进程/日志：`data/bugflow.pid`、`logs/bugflow.log`
 - 启动配置：`config.yaml`（权限 600，仅放密码散列或密码文件路径）
 
@@ -169,7 +169,7 @@ BugFlow 刻意区分两类配置：
 | `pi_bin` | `pi` | Pi 默认可执行文件（Profile 可覆盖） |
 | `omp_bin` | `omp` | OMP 默认可执行文件 |
 | `admin.username` | `admin` | 管理员账号 |
-| `admin.password_hash` | — | bcrypt 散列（用 `bugflow hash-password` 生成），与 `password_file` 二选一 |
+| `admin.password_hash` | — | 默认管理员 bcrypt 散列（用 `bugflow hash-password` 生成），与 `password_file` 二选一；Web 端设置的自定义密码优先于该默认值 |
 | `admin.password_file` | — | 600 权限文件，第 1 行为初始明文密码（至少 8 位），服务启动时在内存中生成 bcrypt |
 | `session_secret` | 自动生成并持久化到 `<data_dir>/.session_secret` | ≥32 字符；用于会话令牌哈希（更换会使现有会话失效） |
 | `session_ttl_hours` | `168` | 会话有效期 |
@@ -404,6 +404,7 @@ Worker 提示词末尾要求最后一块为固定代码块：
 | `GET /api/health` | 公开健康检查（含 DB ping 与版本） |
 | `POST /api/v1/auth/login` | `{username,password}` → 设置会话 Cookie；失败限速 |
 | `POST /api/v1/auth/logout` | 吊销当前会话并清 Cookie |
+| `PUT /api/v1/auth/password` | `{current_password,new_password}` 设置自定义管理员密码（立即生效，保留当前会话、吊销其他会话；旧密码/新密码校验失败返回 400） |
 | `GET /api/v1/auth/me` | 当前登录用户与会话过期时间 |
 | `GET /api/v1/meta` | 状态枚举/中文标签/清晰度/思考等级/角色/runtime |
 | `GET /api/v1/tickets` | 列表/筛选/搜索/排序/分页：`q,status,priority,severity,clarity,assignee,sort,page,page_size`；返回 `items,total,counts,total_all` |
@@ -488,7 +489,7 @@ SSE 事件（`data: {"id":..,"type":"..","data":{...},"ts":".."}`）：`ticket.u
 不会。代码只实现了登录、抓列表与抓详情（GET/POST 登录表单），没有任何评论/状态/指派写接口；README 将回写列为后续扩展。
 
 **Q：前端/接口如何处理凭据？**
-管理员密码只以 bcrypt 散列存在 config 或 600 文件；会话表只存 token 的 SHA-256（加 session secret）；Cookie HttpOnly + SameSite=Lax；SSE 用同源 Cookie；日志只记录必要事件，不记录密码/Cookie/请求体中的敏感字段；`config.yaml`、`data/`、`logs/`、凭据/密码文件均已 gitignore；`config.example.yaml` 不含任何真实凭据。
+管理员密码只以 bcrypt 散列存在 config / 600 文件或 SQLite `admin_credentials` 表（不保存明文、不回传前端）；会话表只存 token 的 SHA-256（加 session secret）；Cookie HttpOnly + SameSite=Lax；SSE 用同源 Cookie；日志只记录必要事件，不记录密码/Cookie/请求体中的敏感字段；`config.yaml`、`data/`、`logs/`、凭据/密码文件均已 gitignore；`config.example.yaml` 不含任何真实凭据。
 
 **Q：单库能否多实例？**
 不能，启动时 `flock` 单实例锁会拒绝第二个实例；SQLite 使用 WAL + busytimeout + 单连接池保证并发安全。

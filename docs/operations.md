@@ -55,7 +55,7 @@ make build
 ## 安全运维
 
 - 启动配置、管理员密码文件、Cookie 文件与部署凭据必须限制权限（推荐 600）且不要提交到版本库。
-- 管理员密码轮换：`./bin/bugflow hash-password '<新密码>'` → 替换配置中的 `admin.password_hash` 或密码文件 → 重启。
+- 管理员密码轮换：登录后在「设置 → 账户与密码」设置自定义密码（SQLite 存 bcrypt 散列，立即生效并覆盖默认密码，无重启）；默认密码仍可用 `./bin/bugflow hash-password '<新密码>'` → 替换配置中的 `admin.password_hash` 或密码文件 → 重启。若忘记自定义密码，执行 `./bin/bugflow reset-password -config config.yaml` 清除自定义覆盖并吊销全部会话，回退使用启动配置默认密码。
 - 禅道认证仅使用 Cookie：在平台设置中保存，写入数据目录下的 `zentao_cookie`（600），不回显、不写审计、不写日志；`GET /api/v1/settings` 仅返回 `zentao_cookie_configured`。
 - 预览 URL 禁止 localhost/127.0.0.1；外部命令以 argv 执行、无 shell 拼接；派单 slug 强制 `^bug-[0-9]+-[a-z0-9-]+$` 且 ≤80 字符。
 - 验收合并会写入主仓库并推送远端；未经人工确认不会执行。

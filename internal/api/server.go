@@ -62,6 +62,7 @@ func NewServer(st *store.Store, cfg *config.Config, sm *settings.Manager, bus *e
 	s := &Server{st: st, cfg: cfg, sm: sm, bus: bus, auth: au, tickets: tickets, runner: rn, profiles: profiles, leases: leases, syncer: sy, logger: logger}
 	s.assistant = assistant.New(st, cfg, sm, bus, profiles, logger)
 	s.preview = container.New(st, cfg, sm, bus, logger)
+	leases.SetContainerStopper(s.preview.StopTicketContainers)
 	s.preview.ReconcileOnStartup()
 	s.router = s.buildRouter()
 	return s
@@ -82,6 +83,7 @@ func (s *Server) buildRouter() chi.Router {
 				r.Use(s.requireAuth)
 				r.Get("/auth/me", s.handleMe)
 				r.Post("/auth/logout", s.handleLogout)
+				r.Put("/auth/password", s.handleChangePassword)
 				r.Get("/meta", s.handleMeta)
 
 				r.Get("/projects", s.handleListProjects)
@@ -274,6 +276,15 @@ func (s *Server) mapError(w http.ResponseWriter, err error) {
 	}
 	if errors.Is(err, auth.CredentialsError) {
 		writeErr(w, http.StatusUnauthorized, "invalid_credentials", "账号或密码错误")
+		return
+	}
+	var pwdErr *auth.PasswordError
+	if errors.As(err, &pwdErr) {
+		writeErr(w, http.StatusBadRequest, "validation_error", pwdErr.Msg)
+		return
+	}
+	if errors.Is(err, auth.ErrInvalidCurrentPassword) {
+		writeErr(w, http.StatusBadRequest, "validation_error", "当前密码不正确")
 		return
 	}
 	if errors.Is(err, errBadBody) {

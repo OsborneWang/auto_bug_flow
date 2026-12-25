@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
   NButton, NIcon, NInput, NInputNumber, NSelect, NSwitch, NAlert, NSpin, NTabs, NTabPane, NTag, NDynamicTags, NTooltip, NPopconfirm,
 } from 'naive-ui'
@@ -25,6 +25,7 @@ import { useAppStore } from '@/stores/app'
 import { formatTime, relativeTime } from '@/utils/format'
 
 const app = useAppStore()
+const route = useRoute()
 const router = useRouter()
 const dialog = useDialog()
 const message = useMessage()
@@ -51,6 +52,9 @@ const cookieTesting = ref(false)
 const testResult = ref<any>(null)
 const buildBackendText = ref('')
 const buildFrontendText = ref('')
+const passwordForm = reactive({ current: '', next: '', confirm: '' })
+const passwordSaving = ref(false)
+const passwordError = ref('')
 
 const cmdKeys = [
   { key: 'worktree_create', label: '工作区创建命令', desc: '留空使用平台内置通用适配器（git worktree + 隔离数据库）；也可配置项目自定义命令' },
@@ -69,6 +73,7 @@ const sections = [
   { key: 'project', label: '项目与命令模板', icon: CodeSlashOutline, desc: '项目根目录、仓库与隔离/清理适配器' },
   { key: 'prompt', label: '提交与提示词', icon: DocumentTextOutline, desc: '提交信息模板与全局系统提示' },
   { key: 'network', label: '预览网络', icon: WifiOutline, desc: '局域网预览主机与网卡' },
+  { key: 'account', label: '账户与密码', icon: ShieldCheckmarkOutline, desc: '自定义管理员登录密码' },
   { key: 'startup', label: '启动配置与审计', icon: SettingsOutline, desc: '只读启动配置、设置审计与恢复默认' },
 ]
 
@@ -304,6 +309,63 @@ async function testZentao() {
   }
 }
 
+const passwordSource = computed(() => String(startup.value?.admin_password_source || ''))
+const passwordSourceLabel = computed(() => {
+  if (passwordSource.value === 'custom') return '已使用自定义密码'
+  if (passwordSource.value === 'password_file') return '使用默认密码文件'
+  if (passwordSource.value === 'config') return '使用启动配置默认密码'
+  return '未知来源'
+})
+const passwordSourceStyle = computed(() =>
+  passwordSource.value === 'custom'
+    ? { background: 'rgba(16,185,129,.14)', color: '#059669' }
+    : { background: 'rgba(245,158,11,.15)', color: '#d97706' },
+)
+
+function clearPasswordForm() {
+  passwordForm.current = ''
+  passwordForm.next = ''
+  passwordForm.confirm = ''
+  passwordError.value = ''
+}
+
+async function changePassword() {
+  if (passwordSaving.value) return
+  passwordError.value = ''
+  if (!passwordForm.current) {
+    passwordError.value = '请输入当前密码'
+    return
+  }
+  if ([...passwordForm.next].length < 8) {
+    passwordError.value = '新密码长度至少 8 位'
+    return
+  }
+  if (new TextEncoder().encode(passwordForm.next).length > 72) {
+    passwordError.value = '新密码长度不能超过 72 字节'
+    return
+  }
+  if (passwordForm.next !== passwordForm.confirm) {
+    passwordError.value = '两次输入的新密码不一致'
+    return
+  }
+  passwordSaving.value = true
+  try {
+    const res = await api<any>('/auth/password', {
+      method: 'PUT',
+      body: { current_password: passwordForm.current, new_password: passwordForm.next },
+    })
+    if (res?.startup) startup.value = res.startup
+    clearPasswordForm()
+    message.success('自定义密码已更新并立即生效，其他会话已失效')
+    await reloadMeta()
+  } catch (e) {
+    passwordError.value = e instanceof ApiError ? e.message : '修改密码失败'
+    message.error(passwordError.value)
+  } finally {
+    passwordSaving.value = false
+  }
+}
+
 const startupRows = computed(() => {
   const s = startup.value || {}
   const rows: { label: string; value: any; note?: string }[] = [
@@ -314,7 +376,20 @@ const startupRows = computed(() => {
     { label: 'Pi 可执行文件', value: s.pi_bin },
     { label: 'OMP 可执行文件', value: s.omp_bin },
     { label: '管理员账号', value: s.admin_username },
-    { label: '管理员密码来源', value: s.admin_password_source === 'config' ? 'config.yaml password_hash' : s.admin_password_source === 'password_file' ? 'password_file（600）' : '—' },
+    {
+      label: '管理员密码来源',
+      value:
+        s.admin_password_source === 'custom'
+          ? '自定义密码（SQLite 覆盖，立即生效）'
+          : s.admin_password_source === 'config'
+            ? 'config.yaml password_hash'
+            : s.admin_password_source === 'password_file'
+              ? 'password_file（600）'
+              : '—',
+      note: s.admin_password_source === 'custom' && s.admin_password_updated_at
+        ? `更新于 ${formatTime(s.admin_password_updated_at)}${s.admin_password_updated_by ? ' · ' + s.admin_password_updated_by : ''}`
+        : '',
+    },
     { label: '会话有效期（小时）', value: s.session_ttl_hours },
     { label: '日志级别', value: s.log_level },
     { label: '配置文件路径', value: s.config_path || '环境变量 / 默认值' },
@@ -330,6 +405,8 @@ const syncStatusLabel = computed(() => {
 
 let offEvent: (() => void) | null = null
 onMounted(async () => {
+  const sec = typeof route.query.section === 'string' ? route.query.section : ''
+  if (sections.some((s) => s.key === sec)) activeSection.value = sec
   await load()
   offEvent = app.onEvent((ev) => {
     if (ev.type === 'sync.status' || ev.type === 'ticket.updated') {
@@ -341,6 +418,12 @@ watch(
   () => app.syncRevision,
   () => {
     if (!syncing.value) reloadMeta()
+  },
+)
+watch(
+  () => route.query.section,
+  (sec) => {
+    if (typeof sec === 'string' && sections.some((s) => s.key === sec)) activeSection.value = sec
   },
 )
 onBeforeUnmount(() => offEvent?.())
@@ -813,6 +896,63 @@ onBeforeUnmount(() => offEvent?.())
           </div>
         </div>
 
+        <!-- 账户与密码 -->
+        <div v-show="activeSection === 'account'" class="section-stack">
+          <div class="bf-card">
+            <div class="bf-card-header">
+              <div class="bf-card-title"><n-icon class="icon" :component="ShieldCheckmarkOutline" /> 管理员登录密码</div>
+              <span class="bf-chip" :style="passwordSourceStyle">{{ passwordSourceLabel }}</span>
+            </div>
+            <div class="form-grid two">
+              <div class="field span2">
+                <label>当前密码</label>
+                <n-input
+                  v-model:value="passwordForm.current"
+                  type="password"
+                  show-password-on="click"
+                  autocomplete="current-password"
+                  placeholder="请输入当前登录密码"
+                  @keyup.enter="changePassword"
+                />
+              </div>
+              <div class="field">
+                <label>新密码</label>
+                <n-input
+                  v-model:value="passwordForm.next"
+                  type="password"
+                  show-password-on="click"
+                  autocomplete="new-password"
+                  placeholder="至少 8 位，最多 72 字节"
+                  @keyup.enter="changePassword"
+                />
+              </div>
+              <div class="field">
+                <label>确认新密码</label>
+                <n-input
+                  v-model:value="passwordForm.confirm"
+                  type="password"
+                  show-password-on="click"
+                  autocomplete="new-password"
+                  placeholder="再次输入新密码"
+                  @keyup.enter="changePassword"
+                />
+              </div>
+            </div>
+            <div v-if="startup.admin_password_updated_at" class="bf-muted" style="margin-top: 10px">
+              上次自定义更新：{{ formatTime(startup.admin_password_updated_at) }}{{ startup.admin_password_updated_by ? ' · ' + startup.admin_password_updated_by : '' }}
+            </div>
+            <n-alert v-if="passwordError" type="error" :show-icon="true" style="margin-top: 10px">{{ passwordError }}</n-alert>
+            <div class="cookie-actions">
+              <n-button type="primary" :loading="passwordSaving" @click="changePassword">保存新密码</n-button>
+              <n-button secondary :disabled="passwordSaving" @click="clearPasswordForm">清空</n-button>
+            </div>
+            <n-alert type="info" :show-icon="true" style="margin-top: 14px">
+              自定义密码保存在 SQLite（仅保存 bcrypt 散列），保存后立即生效并覆盖 config.yaml / password_file 中的默认密码，无需重启；修改后保留当前会话，其他已登录会话会自动失效。
+              如忘记自定义密码，可在服务器执行 <code class="mono">./bin/bugflow reset-password -config config.yaml</code> 清除自定义密码并回退使用默认密码。
+            </n-alert>
+          </div>
+        </div>
+
         <!-- 启动配置与审计 -->
         <div v-show="activeSection === 'startup'" class="section-stack">
           <div class="bf-card">
@@ -828,7 +968,7 @@ onBeforeUnmount(() => offEvent?.())
               </div>
             </div>
             <n-alert type="warning" :show-icon="true" style="margin-top: 14px">
-              启动配置来自 config.yaml / 环境变量：监听地址、data_dir、SQLite 路径、Pi/OMP 默认可执行文件、管理员账号与密码散列、会话密钥与 TTL、日志级别。修改请编辑 config.yaml 并重启服务。禅道认证 Cookie 在平台设置中独立安全存储，不落设置审计、不回传前端。
+              启动配置来自 config.yaml / 环境变量：监听地址、data_dir、SQLite 路径、Pi/OMP 默认可执行文件、管理员账号与默认密码散列、会话密钥与 TTL、日志级别。默认配置修改请编辑 config.yaml 并重启服务；自定义管理员密码可在「账户与密码」中设置，立即生效并覆盖默认密码。禅道认证 Cookie 在平台设置中独立安全存储，不落设置审计、不回传前端。
             </n-alert>
             <div class="reset-box">
               <div>

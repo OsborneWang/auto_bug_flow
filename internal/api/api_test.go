@@ -189,6 +189,119 @@ func TestAuthSessionRateLimitAndErrors(t *testing.T) {
 	}
 }
 
+func TestCustomPasswordChangeAndRecovery(t *testing.T) {
+	ts, st, cfg := newAPIServer(t)
+	newClient := func() *http.Client {
+		jar, _ := cookiejar.New(nil)
+		return &http.Client{Jar: jar, Timeout: 10 * time.Second}
+	}
+	login := func(client *http.Client, password string) int {
+		code, _ := doJSON(t, client, "POST", ts.URL+"/api/v1/auth/login", map[string]string{"username": "admin", "password": password})
+		return code
+	}
+
+	clientA := newClient()
+	clientB := newClient()
+	if code := login(clientA, "correct-horse-battery"); code != 200 {
+		t.Fatalf("initial login A failed: %d", code)
+	}
+	if code := login(clientB, "correct-horse-battery"); code != 200 {
+		t.Fatalf("initial login B failed: %d", code)
+	}
+
+	// Default source is startup config.
+	code, out := doJSON(t, clientA, "GET", ts.URL+"/api/v1/settings", map[string]any{})
+	if code != 200 {
+		t.Fatalf("get settings: %d %v", code, out)
+	}
+	if out["startup"].(map[string]any)["admin_password_source"] != "config" {
+		t.Fatalf("expected config password source, got %v", out["startup"])
+	}
+
+	// Wrong current password is rejected as validation error and does not log out session.
+	code, out = doJSON(t, clientA, "PUT", ts.URL+"/api/v1/auth/password", map[string]string{
+		"current_password": "wrong-password", "new_password": "new-secret-123",
+	})
+	if code != 400 {
+		t.Fatalf("wrong current password should be 400, got %d %v", code, out)
+	}
+	if code, _ = doJSON(t, clientA, "GET", ts.URL+"/api/v1/auth/me", map[string]any{}); code != 200 {
+		t.Fatalf("current session should stay valid after failed password change, got %d", code)
+	}
+
+	// Too-short password rejected.
+	code, out = doJSON(t, clientA, "PUT", ts.URL+"/api/v1/auth/password", map[string]string{
+		"current_password": "correct-horse-battery", "new_password": "short",
+	})
+	if code != 400 {
+		t.Fatalf("short password should be 400, got %d %v", code, out)
+	}
+
+	// Change password successfully.
+	code, out = doJSON(t, clientA, "PUT", ts.URL+"/api/v1/auth/password", map[string]string{
+		"current_password": "correct-horse-battery", "new_password": "new-secret-123",
+	})
+	if code != 200 {
+		t.Fatalf("change password failed: %d %v", code, out)
+	}
+	pwd := out["password"].(map[string]any)
+	if pwd["source"] != "custom" || pwd["updated_at"] == "" {
+		t.Fatalf("unexpected password info: %v", pwd)
+	}
+	// Current session remains valid, other sessions revoked.
+	if code, _ = doJSON(t, clientA, "GET", ts.URL+"/api/v1/auth/me", map[string]any{}); code != 200 {
+		t.Fatalf("current session should remain after password change, got %d", code)
+	}
+	if code, _ = doJSON(t, clientB, "GET", ts.URL+"/api/v1/auth/me", map[string]any{}); code != 401 {
+		t.Fatalf("other session should be revoked, got %d", code)
+	}
+
+	// New password works, old startup password no longer works.
+	clientC := newClient()
+	if code := login(clientA, "correct-horse-battery"); code != 401 {
+		t.Fatalf("old password should fail after custom change, got %d", code)
+	}
+	if code := login(clientC, "new-secret-123"); code != 200 {
+		t.Fatalf("new custom password login failed: %d", code)
+	}
+	code, out = doJSON(t, clientC, "GET", ts.URL+"/api/v1/settings", map[string]any{})
+	if code != 200 {
+		t.Fatalf("get settings after change: %d %v", code, out)
+	}
+	startup := out["startup"].(map[string]any)
+	if startup["admin_password_source"] != "custom" || startup["admin_password_updated_at"] == "" {
+		t.Fatalf("expected custom source in startup view: %v", startup)
+	}
+	if strings.Contains(fmt.Sprint(out), "$2a$") || strings.Contains(fmt.Sprint(out), "$2b$") {
+		t.Fatalf("password hash must not be exposed in settings response")
+	}
+
+	// A fresh auth service (simulating restart) also uses the persisted custom hash.
+	au := auth.New(st, cfg)
+	if _, _, err := au.Login("admin", "new-secret-123", "127.0.0.1", "test"); err != nil {
+		t.Fatalf("new auth service should accept custom password: %v", err)
+	}
+	if _, _, err := au.Login("admin", "correct-horse-battery", "127.0.0.1", "test"); err == nil {
+		t.Fatalf("new auth service should reject old default password")
+	}
+
+	// Recovery: clearing the custom override restores startup password and revokes sessions.
+	deleted, err := au.ResetCustomPassword("admin", "test")
+	if err != nil || !deleted {
+		t.Fatalf("reset custom password: deleted=%v err=%v", deleted, err)
+	}
+	if code, _ = doJSON(t, clientC, "GET", ts.URL+"/api/v1/auth/me", map[string]any{}); code != 401 {
+		t.Fatalf("sessions should be revoked after reset, got %d", code)
+	}
+	clientD := newClient()
+	if code := login(clientD, "correct-horse-battery"); code != 200 {
+		t.Fatalf("default password should work again after reset, got %d", code)
+	}
+	if code := login(newClient(), "new-secret-123"); code != 401 {
+		t.Fatalf("old custom password should fail after reset, got %d", code)
+	}
+}
+
 func TestSettingsResetRequiresConfirm(t *testing.T) {
 	ts, _, _ := newAPIServer(t)
 	jar, _ := cookiejar.New(nil)

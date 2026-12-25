@@ -27,6 +27,8 @@ BugFlow 有两类配置：**启动配置**（`config.yaml` + 环境变量，重�
 ./bin/bugflow hash-password '至少8位密码'
 ```
 
+Web 端可在「设置 → 账户与密码」设置自定义管理员密码：仅 bcrypt 散列存入 SQLite `admin_credentials` 表，立即生效且无需重启，并覆盖上述启动配置默认密码；修改后保留当前会话、吊销其他会话。忘记自定义密码时执行 `./bin/bugflow reset-password -config config.yaml` 清除自定义覆盖并回退默认密码。
+
 ### 环境变量覆盖
 
 `BUGFLOW_CONFIG`、`BUGFLOW_LISTEN`、`BUGFLOW_DATA_DIR`、`BUGFLOW_DB_PATH`、`BUGFLOW_ZENTAO_CRED`、`BUGFLOW_PI_BIN`、`BUGFLOW_OMP_BIN`、`BUGFLOW_ADMIN_USER`、`BUGFLOW_ADMIN_PASSWORD_HASH`、`BUGFLOW_ADMIN_PASSWORD_FILE`、`BUGFLOW_SESSION_SECRET`、`BUGFLOW_LOG_LEVEL`。

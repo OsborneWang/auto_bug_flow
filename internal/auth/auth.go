@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/crypto/bcrypt"
 
@@ -56,6 +57,23 @@ func (e *RateLimitError) Error() string {
 // CredentialsError indicates invalid username or password.
 var CredentialsError = errors.New("账号或密码错误")
 
+// ErrInvalidCurrentPassword indicates the supplied current password is wrong.
+var ErrInvalidCurrentPassword = errors.New("当前密码不正确")
+
+// PasswordError is a validation error for a new password.
+type PasswordError struct {
+	Msg string
+}
+
+func (e *PasswordError) Error() string { return e.Msg }
+
+// PasswordInfo describes the active administrator password source.
+type PasswordInfo struct {
+	Source    string `json:"source"`
+	UpdatedAt string `json:"updated_at,omitempty"`
+	UpdatedBy string `json:"updated_by,omitempty"`
+}
+
 func hashToken(secret, token string) string {
 	h := sha256.Sum256([]byte(secret + ":" + token))
 	return hex.EncodeToString(h[:])
@@ -67,6 +85,112 @@ func randomToken() (string, error) {
 		return "", err
 	}
 	return base64.RawURLEncoding.EncodeToString(b), nil
+}
+
+func (s *Service) configPasswordSource() string {
+	if s.cfg.Admin.PasswordHash != "" {
+		return "config"
+	}
+	if s.cfg.Admin.PasswordFile != "" {
+		return "password_file"
+	}
+	return ""
+}
+
+// effectivePasswordHash returns the custom DB password hash when set,
+// otherwise the startup-configured password hash.
+func (s *Service) effectivePasswordHash() (string, string, *store.AdminCredential, error) {
+	cred, err := s.st.GetAdminCredential(s.cfg.Admin.Username)
+	if err != nil {
+		return "", "", nil, err
+	}
+	if cred != nil && cred.PasswordHash != "" {
+		return cred.PasswordHash, "custom", cred, nil
+	}
+	return s.cfg.ResolvedPass, s.configPasswordSource(), nil, nil
+}
+
+// PasswordInfo returns non-sensitive metadata about the active password source.
+func (s *Service) PasswordInfo() (PasswordInfo, error) {
+	_, source, cred, err := s.effectivePasswordHash()
+	if err != nil {
+		return PasswordInfo{}, err
+	}
+	info := PasswordInfo{Source: source}
+	if cred != nil {
+		info.UpdatedAt = cred.UpdatedAt
+		info.UpdatedBy = cred.UpdatedBy
+	}
+	return info, nil
+}
+
+// ChangePassword verifies the current password, stores a new custom bcrypt
+// hash in SQLite (overriding the startup config) and revokes all other
+// sessions for the account while keeping the current session valid.
+func (s *Service) ChangePassword(username, currentPassword, newPassword, currentToken, ip string) (PasswordInfo, error) {
+	if username == "" {
+		username = s.cfg.Admin.Username
+	}
+	if currentPassword == "" {
+		return PasswordInfo{}, &PasswordError{Msg: "请输入当前密码"}
+	}
+	if utf8.RuneCountInString(newPassword) < 8 {
+		return PasswordInfo{}, &PasswordError{Msg: "新密码长度至少 8 位"}
+	}
+	if len(newPassword) > 72 {
+		return PasswordInfo{}, &PasswordError{Msg: "新密码长度不能超过 72 字节"}
+	}
+	if strings.TrimSpace(newPassword) == "" {
+		return PasswordInfo{}, &PasswordError{Msg: "新密码不能全为空白字符"}
+	}
+	if newPassword == currentPassword {
+		return PasswordInfo{}, &PasswordError{Msg: "新密码不能与当前密码相同"}
+	}
+	hash, _, _, err := s.effectivePasswordHash()
+	if err != nil {
+		return PasswordInfo{}, err
+	}
+	if bcrypt.CompareHashAndPassword([]byte(hash), []byte(currentPassword)) != nil {
+		_ = s.st.AddAudit(username, "password_change_failed", "auth", "当前密码校验失败", ip)
+		return PasswordInfo{}, ErrInvalidCurrentPassword
+	}
+	newHash, err := bcrypt.GenerateFromPassword([]byte(newPassword), bcrypt.DefaultCost)
+	if err != nil {
+		return PasswordInfo{}, err
+	}
+	if err := s.st.SetAdminCredential(username, string(newHash), username); err != nil {
+		return PasswordInfo{}, err
+	}
+	keepID := ""
+	if currentToken != "" {
+		keepID = hashToken(s.cfg.SessionSecret, currentToken)
+	}
+	if _, err := s.st.RevokeOtherLoginSessions(username, keepID); err != nil {
+		_ = s.st.AddAudit(username, "password_changed", "auth", "自定义管理员密码已更新（旧会话吊销失败）", ip)
+		return PasswordInfo{}, err
+	}
+	_ = s.st.AddAudit(username, "password_changed", "auth", "自定义管理员密码已更新，其他会话已失效", ip)
+	return s.PasswordInfo()
+}
+
+// ResetCustomPassword removes the custom password override (CLI recovery).
+// After this, login falls back to the startup-configured password and all
+// existing sessions are revoked.
+func (s *Service) ResetCustomPassword(username, ip string) (bool, error) {
+	if username == "" {
+		username = s.cfg.Admin.Username
+	}
+	deleted, err := s.st.DeleteAdminCredential(username)
+	if err != nil {
+		return false, err
+	}
+	if _, err := s.st.RevokeAllLoginSessions(username); err != nil {
+		return deleted, err
+	}
+	if deleted {
+		_ = s.st.AddAudit(username, "password_reset", "auth", "已清除自定义管理员密码，回退使用启动配置密码", ip)
+	}
+	return deleted, nil
 }
 
 // Login verifies credentials, enforces rate limits and creates a session.
@@ -89,7 +213,11 @@ func (s *Service) Login(username, password, ip, userAgent string) (string, *stor
 	}
 	s.mu.Unlock()
 
-	ok := username == s.cfg.Admin.Username && bcrypt.CompareHashAndPassword([]byte(s.cfg.ResolvedPass), []byte(password)) == nil
+	hash, _, _, err := s.effectivePasswordHash()
+	if err != nil {
+		return "", nil, err
+	}
+	ok := username == s.cfg.Admin.Username && bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)) == nil
 	if !ok {
 		s.mu.Lock()
 		a := s.attempts[key]

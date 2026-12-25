@@ -13,6 +13,7 @@ import {
   LogOutOutline,
   CheckmarkDoneOutline,
   ChevronDownOutline,
+  KeyOutline,
 } from '@vicons/ionicons5'
 import SidebarNav from './SidebarNav.vue'
 import { useAppStore } from '@/stores/app'
@@ -183,10 +184,15 @@ function onThemeSelect(key: ThemeMode) {
 }
 
 const userOptions: any[] = [
+  { label: '修改密码', key: 'password', icon: KeyOutline },
   { label: '退出登录', key: 'logout', icon: LogOutOutline },
 ]
 
 function onUserSelect(key: string) {
+  if (key === 'password') {
+    router.push({ path: '/settings', query: { section: 'account' } })
+    return
+  }
   if (key === 'logout') {
     dialog.warning({
       title: '退出登录',

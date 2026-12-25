@@ -26,10 +26,13 @@
 | GET `/api/health` | 否 | — | `{"status":"ok","version":"1.0.0","time":"..."}` |
 | POST `/api/v1/auth/login` | 否 | `{"username","password"}` | `{"user":{"username"},"expires_at"}` + Cookie；失败 401；限速 429 + `Retry-After` |
 | POST `/api/v1/auth/logout` | ✓ | `{}` | `{"ok":true}`，吊销服务端会话并清 Cookie |
+| PUT `/api/v1/auth/password` | ✓ | `{"current_password","new_password"}` | 校验当前密码后保存新的自定义 bcrypt 散列（覆盖启动配置默认密码，立即生效，无需重启）；新密码至少 8 位、最多 72 字节；保留当前会话并吊销该账号其他会话；返回 `{"ok":true,"password":{"source":"custom","updated_at","updated_by"},"startup"}`；当前密码错误/弱密码 400 |
 | GET `/api/v1/auth/me` | ✓ | — | `{"user":{"username"},"expires_at","created_at"}` |
 | GET `/api/v1/meta` | ✓ | — | 状态顺序与中文标签、清晰度、思考等级、角色、runtime、版本 |
 
 登录限速：同一 IP+账号 15 分钟内失败累计 5 次起按 120s × 2^(n-5) 指数退避（上限 600s）；成功登录清零；失败/成功写 `audit_log`。
+
+自定义管理员密码存于 SQLite `admin_credentials` 表（仅 bcrypt 散列），优先于 config.yaml / password_file 中的默认密码；`GET /api/v1/settings` 的 `startup.admin_password_source` 为 `custom` / `config` / `password_file`（不回传散列）。若忘记自定义密码，可在服务器执行 `./bin/bugflow reset-password -config config.yaml` 清除自定义密码（同时吊销全部会话）并回退默认密码。
 
 ## 工单
 

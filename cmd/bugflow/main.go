@@ -47,6 +47,10 @@ func main() {
 		fmt.Println(string(h))
 		return
 	}
+	if len(os.Args) > 1 && os.Args[1] == "reset-password" {
+		runResetPassword(os.Args[2:])
+		return
+	}
 	configPath := ""
 	args := os.Args[1:]
 	for i := 0; i < len(args); i++ {
@@ -57,7 +61,7 @@ func main() {
 				i++
 			}
 		case "-h", "--help":
-			fmt.Println("用法: bugflow [-config config.yaml] | bugflow hash-password <密码>")
+			fmt.Println("用法: bugflow [-config config.yaml] | bugflow hash-password <密码> | bugflow reset-password [-config config.yaml]")
 			return
 		}
 	}
@@ -110,7 +114,9 @@ func main() {
 	au := auth.New(st, cfg)
 	sy := syncer.New(st, cfg, sm, bus, tk, logger)
 	rn := runner.New(st, cfg, sm, bus, profiles, tk, ls, logger)
-	rn.SetContainer(container.New(st, cfg, sm, bus, logger))
+	cs := container.New(st, cfg, sm, bus, logger)
+	rn.SetContainer(cs)
+	ls.SetContainerStopper(cs.StopTicketContainers)
 
 	rootCtx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -198,6 +204,47 @@ func acquireLock(path string) (*os.File, error) {
 	_, _ = f.WriteString(fmt.Sprintf("%d\n", os.Getpid()))
 	_, _ = f.Seek(0, 0)
 	return f, nil
+}
+
+// runResetPassword clears the custom admin password stored in SQLite so login
+// falls back to config.yaml / password_file (recovery when the custom password
+// is forgotten).
+func runResetPassword(args []string) {
+	configPath := ""
+	for i := 0; i < len(args); i++ {
+		switch args[i] {
+		case "-config", "--config":
+			if i+1 < len(args) {
+				configPath = args[i+1]
+				i++
+			}
+		case "-h", "--help":
+			fmt.Println("用法: bugflow reset-password [-config config.yaml]")
+			return
+		}
+	}
+	cfg, err := config.Load(configPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "加载配置失败:", err)
+		os.Exit(1)
+	}
+	st, err := store.Open(cfg.DatabasePath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "打开数据库失败:", err)
+		os.Exit(1)
+	}
+	defer st.Close()
+	au := auth.New(st, cfg)
+	deleted, err := au.ResetCustomPassword(cfg.Admin.Username, "cli")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "重置管理员密码失败:", err)
+		os.Exit(1)
+	}
+	if deleted {
+		fmt.Println("已清除自定义管理员密码，并吊销全部登录会话；请使用 config.yaml / password_file 中的默认管理员密码重新登录。")
+	} else {
+		fmt.Println("当前没有自定义管理员密码，默认密码保持不变。")
+	}
 }
 
 // runRuntimeCommand is a host-side helper for Worker Pi to start/restart/stop
